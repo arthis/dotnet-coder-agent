@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+workspace/
+*.log
+.DS_Store
+spec-*-example*/  # Example spec folders

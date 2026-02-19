@@ -1,0 +1,31 @@
+{
+  "objective": "Example .NET application setup",
+  "target_framework": ".NET 8.0",
+  "architecture": "Simple console application",
+  "constraints": [
+    "Keep it simple",
+    "Follow .NET conventions"
+  ],
+  "steps": [
+    {
+      "id": "setup-solution",
+      "title": "Setup solution structure",
+      "rationale": "Create the base solution file",
+      "commands_to_run": ["dotnet new sln -n ExampleApp"],
+      "files_to_create_or_modify": ["ExampleApp.sln"]
+    },
+    {
+      "id": "create-console-project",
+      "title": "Create console project",
+      "rationale": "Add a console application to the solution",
+      "commands_to_run": [
+        "dotnet new console -n ExampleApp.Console",
+        "dotnet sln add ExampleApp.Console"
+      ],
+      "files_to_create_or_modify": [
+        "ExampleApp.Console/Program.cs",
+        "ExampleApp.Console/ExampleApp.Console.csproj"
+      ]
+    }
+  ]
+}

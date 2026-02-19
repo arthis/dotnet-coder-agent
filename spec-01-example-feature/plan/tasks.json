@@ -1,0 +1,10 @@
+{
+  "tasks": [
+    {
+      "title": "Setup project structure",
+      "detail": "Initialize the solution and create the console project",
+      "owner": "agent",
+      "order": 1
+    }
+  ]
+}
