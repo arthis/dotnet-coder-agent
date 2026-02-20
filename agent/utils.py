@@ -1,13 +1,36 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Type, TypeVar
+from typing import Any, Type, TypeVar, Union
 from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
 
 
-def must_parse_json(text: str) -> Any:
+def must_parse_json(text: Union[str, list]) -> Any:
+    """
+    Parse JSON from model output.
+    
+    Handles both string and list formats (OpenAI's newer models return lists).
+    """
+    # Handle list format (OpenAI gpt-5.x models return content as list)
+    if isinstance(text, list):
+        # Extract text from first text block
+        for item in text:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = item.get("text", "")
+                break
+            elif isinstance(item, str):
+                text = item
+                break
+        else:
+            # If no text block found, try to convert to string
+            text = str(text)
+    
+    # Now text should be a string
+    if not isinstance(text, str):
+        text = str(text)
+    
     text = text.strip()
     try:
         return json.loads(text)
@@ -23,7 +46,7 @@ def must_parse_json(text: str) -> Any:
     raise ValueError("Could not parse JSON from model output.")
 
 
-def parse_as(model: Type[T], text: str) -> T:
+def parse_as(model: Type[T], text: Union[str, list]) -> T:
     return model.model_validate(must_parse_json(text))
 
 

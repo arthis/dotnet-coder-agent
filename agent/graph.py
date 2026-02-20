@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+import re
+import subprocess
 from typing import TypedDict, List, Optional, Set, Dict, Any
 from datetime import datetime
 from enum import Enum
@@ -93,10 +95,28 @@ class CoderState(TypedDict, total=False):
     same_error_threshold: int  # Fail fast after N consecutive identical errors
     max_attempts_before_human: int  # Ask for human intervention after N attempts
     global_fix_memory: List[FixAttempt]
+    # Git integration
+    feature_branch: Optional[str]  # Name of the feature branch created for this spec
 
 
 def _steps_list_text(plan: PlanOutput) -> str:
     return "\n".join([f"- {s.id}: {s.title}" for s in plan.steps])
+
+
+def _sanitize_branch_name(text: str) -> str:
+    """Convert text to a valid Git branch name."""
+    import re
+    # Convert to lowercase
+    text = text.lower()
+    # Replace spaces and special chars with hyphens
+    text = re.sub(r'[^a-z0-9]+', '-', text)
+    # Remove leading/trailing hyphens
+    text = text.strip('-')
+    # Limit length
+    text = text[:50]
+    # Remove trailing hyphen if any
+    text = text.rstrip('-')
+    return text or 'feature'
 
 
 def _calculate_duration(start_time: str, end_time: str) -> str:
@@ -188,6 +208,8 @@ def make_coder_graph(
     temperature: float = 0.2,
     same_error_threshold: int = 5,  # Fail fast after N consecutive identical errors
     max_attempts_before_human: int = 20,  # Ask for human intervention after N attempts total
+    max_post_acknowledgment_attempts: int = 50,  # Max attempts after human acknowledges
+    max_total_attempts: int = 100,  # Hard limit on total attempts
     fixer_model_name: Optional[str] = None,  # Separate model for fixing (can be more powerful)
 ):
     llm = ChatOpenAI(model=model_name, temperature=temperature)
@@ -251,22 +273,123 @@ def make_coder_graph(
             
         state["progress_info"] = progress_info
         
-        # Update overall progress
+        # Update completed count
         completed = sum(1 for p in progress_info.values() if p["status"] == StepStatus.COMPLETED)
         state["completed_steps"] = completed
-        state["current_status"] = f"Step {state.get('step_index', 0) + 1}/{len(state.get('step_queue', []))}: {step_id} ({status.value})"
+    
+    def get_existing_workspace_context(step: Any, max_files: int = 30, max_chars_per_file: int = 3000) -> str:
+        """Read existing workspace files to provide context to the LLM."""
+        context_parts = []
+        files_read = 0
         
-        # Print real-time progress
-        print(f"\n🔄 PROGRESS: {state['current_status']}")
-        if status == StepStatus.IN_PROGRESS:
-            print(f"   ⏱️  Started at {progress_info[step_id]['start_time']}")
-        elif status == StepStatus.COMPLETED:
-            duration = _calculate_duration(progress_info[step_id]["start_time"], progress_info[step_id]["end_time"])
-            print(f"   ✅ Completed in {duration}")
-            if files_modified:
-                print(f"   📝 Modified files: {', '.join(files_modified)}")
-        elif status == StepStatus.FAILED:
-            print(f"   ❌ Failed: {errors}")
+        # Get all workspace files
+        workspace_files = workspace.list_tree()
+        
+        if not workspace_files:
+            return "(workspace is empty - no existing files)"
+        
+        # Priority order for reading files
+        priority_extensions = ['.sln', '.csproj', '.cs']
+        
+        # Sort files by priority
+        def file_priority(file_path: str) -> int:
+            for i, ext in enumerate(priority_extensions):
+                if file_path.endswith(ext):
+                    return i
+            return len(priority_extensions)
+        
+        sorted_files = sorted(workspace_files, key=file_priority)
+        
+        # Read relevant files
+        for file_path in sorted_files:
+            if files_read >= max_files:
+                context_parts.append(f"\n... ({len(workspace_files) - files_read} more files not shown)\n")
+                break
+            
+            # Try to read the file (skip if extension not allowed)
+            try:
+                content = workspace.read_text_if_exists(file_path)
+                if content:
+                    # Truncate if too long
+                    if len(content) > max_chars_per_file:
+                        content = content[:max_chars_per_file] + f"\n... (truncated, {len(content) - max_chars_per_file} chars omitted)"
+                    
+                    context_parts.append(f"\n--- {file_path} ---\n{content}")
+                    files_read += 1
+            except ValueError:
+                # Skip files with disallowed extensions
+                continue
+        
+        if not context_parts:
+            return "(no readable files found)"
+        
+        return "\n".join(context_parts)
+    
+    def extract_test_method(file_content: str, method_name: str, line_number: str) -> str:
+        """Extract a specific test method from a file with surrounding context."""
+        if not file_content or not method_name:
+            return file_content
+        
+        # Skip extraction if method_name looks invalid (generic error messages)
+        if method_name in ["Test Run Failed", "Failed", "Error", "Test Run Failed."]:
+            return file_content
+        
+        lines = file_content.split('\n')
+        target_line = int(line_number) - 1 if line_number and line_number.isdigit() else -1
+        
+        # Find the method by name or by line number
+        method_start = -1
+        method_end = -1
+        
+        # Try to find method by line number first (most accurate)
+        if target_line >= 0 and target_line < len(lines):
+            # Search backwards for method start
+            for i in range(target_line, max(0, target_line - 50), -1):
+                if 'public' in lines[i] and method_name in lines[i]:
+                    method_start = i
+                    break
+        
+        # If not found by line, search by method name
+        if method_start == -1:
+            for i, line in enumerate(lines):
+                if 'public' in line and method_name in line and '(' in line:
+                    method_start = i
+                    break
+        
+        if method_start == -1:
+            return file_content  # Can't find method, return whole file
+        
+        # Find method end (closing brace with same indentation)
+        method_indent = len(lines[method_start]) - len(lines[method_start].lstrip())
+        brace_count = 0
+        found_opening = False
+        
+        for i in range(method_start, min(len(lines), method_start + 200)):
+            if '{' in lines[i]:
+                brace_count += lines[i].count('{')
+                found_opening = True
+            if '}' in lines[i]:
+                brace_count -= lines[i].count('}')
+            if found_opening and brace_count == 0:
+                method_end = i
+                break
+        
+        if method_end == -1:
+            method_end = min(len(lines), method_start + 100)  # Default to 100 lines
+        
+        # Include some context before and after
+        context_before = max(0, method_start - 5)
+        context_after = min(len(lines), method_end + 3)
+        
+        # Extract and annotate
+        extracted_lines = []
+        extracted_lines.append(f">>> TEST METHOD: {method_name} (lines {method_start+1}-{method_end+1}) <<<\n")
+        
+        for i in range(context_before, context_after):
+            line_marker = " ⚠️ " if i == target_line else "    "
+            extracted_lines.append(f"{line_marker}{i+1:4d} | {lines[i]}")
+        
+        return "\n".join(extracted_lines)
     
     def analyze_error_pattern(errors: str) -> Dict[str, Any]:
         """Analyze error patterns to provide better context to fixer"""
@@ -279,8 +402,119 @@ def make_coder_graph(
             "extracted_info": {}
         }
         
+        # Test failures (PRIORITIZE THIS - most common in your case)
+        if "failed!" in error_lower or "test run failed" in error_lower:
+            analysis["error_type"] = "test_failure"
+            analysis["severity"] = "high"
+            
+            # Extract test failure details
+            import re
+            
+            # DEBUG: Save full error to file for inspection
+            try:
+                with open('/tmp/debug_error.txt', 'w') as f:
+                    f.write(f"===== FULL ERROR TEXT =====\n")
+                    f.write(errors)
+                    f.write(f"\n===== END ERROR TEXT =====\n")
+                print(f"   [DEBUG] Full error saved to /tmp/debug_error.txt ({len(errors)} chars)")
+            except:
+                pass
+            
+            # DEBUG: Print sample of error to see format
+            error_lines = errors.split('\n')
+            stack_trace_lines = [line for line in error_lines if 'at Claims' in line or 'at System' in line]
+            if stack_trace_lines:
+                print(f"   [DEBUG] Stack trace samples ({len(stack_trace_lines)} lines):")
+                for line in stack_trace_lines[:3]:
+                    print(f"      {line[:150]}")
+            
+            # Look for failed test names (various formats)
+            failed_tests = re.findall(r'\[FAIL\]\s+([^\n]+)', errors, re.IGNORECASE)
+            # Filter out generic error messages from [FAIL] pattern
+            if failed_tests:
+                generic_messages = ["Test Run Failed", "Failed", "Error", "Test Run Failed."]
+                failed_tests = [t for t in failed_tests if t.strip() not in generic_messages]
+            print(f"   [DEBUG] Pattern 0 ([FAIL]): found {len(failed_tests)} matches after filtering: {failed_tests[:3]}")
+            
+            if not failed_tests:
+                # Try to extract full method name from stack trace
+                # Pattern: at Namespace.Class.MethodName() in /path/to/file.cs:line 123
+                # We want to capture the MethodName which may contain underscores
+                test_method_matches = re.findall(r'at\s+[\w.]+\.(\w+)\(\)\s+in\s+', errors)
+                print(f"   [DEBUG] Pattern 1 (with ' in '): found {len(test_method_matches)} raw matches: {test_method_matches[:3]}")
+                if test_method_matches:
+                    # Filter for test methods (contain "Test" or "Should")
+                    failed_tests = [name for name in test_method_matches 
+                                  if 'Test' in name or 'Should' in name]
+                    print(f"   [DEBUG] After filter: {len(failed_tests)} test methods: {failed_tests[:3]}")
+            
+            # If still no tests found, try without requiring " in " (for truncated stack traces)
+            if not failed_tests:
+                # More permissive: just look for "at ClassName.MethodName()"
+                test_method_matches = re.findall(r'at\s+[\w.]*Tests?[\w.]*\.(\w+)\(\)', errors)
+                print(f"   [DEBUG] Pattern 2 (Tests class): found {len(test_method_matches)} matches: {test_method_matches[:3]}")
+                if test_method_matches:
+                    # All methods from test classes should be test methods
+                    failed_tests = test_method_matches
+            
+            # Last resort: extract from the line that mentions the test file
+            if not failed_tests:
+                # Look for pattern like: DeclarerSinistreCommandHandlerTests.MethodName() in /path
+                test_method_matches = re.findall(r'(\w+)\(\)\s+in\s+.*Tests?[/\\][\w.]+\.cs', errors)
+                print(f"   [DEBUG] Pattern 3 (file path): found {len(test_method_matches)} matches: {test_method_matches[:3]}")
+                if test_method_matches:
+                    failed_tests = [name for name in test_method_matches 
+                                  if 'Test' in name or 'Should' in name or '_' in name]
+            
+            if failed_tests:
+                analysis["extracted_info"]["failed_tests"] = list(set(failed_tests))  # Unique test names
+                analysis["extracted_info"]["test_method_name"] = failed_tests[0]  # Primary failed test
+            else:
+                # Debug: show a sample of the error message to help diagnose
+                print(f"   [DEBUG] ⚠️  NO TEST METHODS EXTRACTED!")
+            
+            # Extract error messages
+            error_messages = re.findall(r'(?:Error Message:|Message:)\s*\n\s*([^\n]+)', errors)
+            if error_messages:
+                analysis["extracted_info"]["error_messages"] = error_messages
+            
+            # Extract expected vs actual values
+            expected_actual = re.findall(r'Expected:\s*([^\n]+).*?Actual:\s*([^\n]+)', errors, re.DOTALL)
+            if expected_actual:
+                analysis["extracted_info"]["expected_vs_actual"] = expected_actual
+            
+            # Extract stack traces to find failing file/line
+            stack_matches = re.findall(r'at ([^\s]+) in ([^:]+):line (\d+)', errors)
+            if stack_matches:
+                analysis["extracted_info"]["stack_trace_locations"] = stack_matches[:5]  # Top 5 stack frames
+                # Extract test file path
+                for method, file_path, line_num in stack_matches:
+                    if 'Test' in file_path:
+                        analysis["extracted_info"]["test_file"] = file_path
+                        analysis["extracted_info"]["test_line"] = line_num
+                        break
+            
+            # Extract assertion failures with more context
+            assertion_failures = re.findall(r'(Assert\.\w+\([^\)]*\))', errors)
+            if assertion_failures:
+                analysis["extracted_info"]["failed_assertions"] = list(set(assertion_failures))
+            
+            analysis["suggested_actions"] = [
+                "READ the test code to understand what it's testing",
+                "READ the implementation code that the test is calling",
+                "Fix the implementation to match the test's expectations",
+                "Check if test setup/mocking is correct",
+                "Verify expected vs actual values in assertions"
+            ]
+            analysis["root_cause_hints"] = [
+                "A unit test is failing - implementation doesn't match expected behavior",
+                "Check the actual error message and stack trace for details",
+                "Compare expected vs actual values if assertion failure",
+                "The test might be correct - fix the production code, not the test"
+            ]
+        
         # Multiple solution files
-        if "specify which project or solution file" in error_lower:
+        elif "specify which project or solution file" in error_lower:
             analysis["error_type"] = "multiple_solution_files"
             analysis["severity"] = "high"
             analysis["suggested_actions"] = [
@@ -444,6 +678,9 @@ def make_coder_graph(
         start_time = datetime.now().isoformat()
         total_steps = len(plan.steps)
         
+        # Create feature branch from objective
+        branch_name = f"feature/{_sanitize_branch_name(plan.objective)}"
+        
         print(f"\n🚀 INITIALIZING CODER AGENT")
         print(f"   📋 Plan: {plan.objective}")
         print(f"   🎯 Framework: {plan.target_framework}")
@@ -451,11 +688,78 @@ def make_coder_graph(
         print(f"   📝 Tasks to process: {len(task_queue)}")
         print(f"   🕐 Started: {start_time}")
         
+        # Create Git feature branch BEFORE any work starts
+        print(f"\n🌿 GIT BRANCH SETUP")
+        try:
+            # Check if we're in a git repo
+            git_check = subprocess.run(
+                ["git", "rev-parse", "--git-dir"],
+                cwd=str(workspace.root),
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            if git_check.returncode == 0:
+                # Get current branch
+                current_branch_result = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=str(workspace.root),
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+                current_branch = current_branch_result.stdout.strip() if current_branch_result.returncode == 0 else "unknown"
+                print(f"   📍 Current branch: {current_branch}")
+                
+                # Create and checkout feature branch
+                branch_result = subprocess.run(
+                    ["git", "checkout", "-b", branch_name],
+                    cwd=str(workspace.root),
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+                
+                if branch_result.returncode == 0:
+                    print(f"   ✅ Created and switched to feature branch: {branch_name}")
+                    print(f"   💡 All changes will be committed to this branch")
+                else:
+                    error_msg = branch_result.stderr.strip()
+                    print(f"   ❌ Failed to create branch: {error_msg}")
+                    # Try to checkout existing branch if it already exists
+                    if "already exists" in error_msg:
+                        checkout_result = subprocess.run(
+                            ["git", "checkout", branch_name],
+                            cwd=str(workspace.root),
+                            capture_output=True,
+                            text=True,
+                            timeout=10
+                        )
+                        if checkout_result.returncode == 0:
+                            print(f"   ✅ Switched to existing branch: {branch_name}")
+                        else:
+                            print(f"   ❌ Could not switch to branch")
+                            branch_name = None
+                    else:
+                        branch_name = None
+            else:
+                print(f"   ⚠️  Not a Git repository")
+                print(f"   💡 To use Git integration, initialize git in workspace:")
+                print(f"      cd {workspace.root}")
+                print(f"      git init")
+                branch_name = None
+        except Exception as e:
+            print(f"   ❌ Git branch setup failed: {e}")
+            import traceback
+            traceback.print_exc()
+            branch_name = None
+        
         state = {
             "plan": plan,
             "tasks": tasks,
             "task_queue": task_queue,
             "task_index": 0,
+            "feature_branch": branch_name,
             "step_queue": [],
             "step_index": 0,
             "executed_steps": [],
@@ -590,6 +894,9 @@ def make_coder_graph(
         sid = state["step_queue"][state["step_index"]]
         step = step_by_id[sid]
 
+        # Read existing workspace context to avoid regenerating files
+        existing_code = get_existing_workspace_context(step)
+
         prompt = USER_CODER_TEMPLATE.format(
             step_id=step.id,
             step_title=step.title,
@@ -600,6 +907,7 @@ def make_coder_graph(
             files="\n- " + "\n- ".join(step.files_to_create_or_modify) if step.files_to_create_or_modify else "(none)",
             repo_tree_hint="\n- " + "\n- ".join(state.get("workspace_tree", [])[:150]) if state.get("workspace_tree") else "(empty)",
             build_errors=state.get("last_errors") or "(none)",
+            existing_code=existing_code,
         )
 
         msg = llm.invoke([SystemMessage(content=SYSTEM_CODER), HumanMessage(content=prompt)])
@@ -659,15 +967,105 @@ def make_coder_graph(
         print(f"   🔨 Running dotnet build...")
         build_log = runner.run("dotnet build")
         
-        print(f"   🧪 Running dotnet test...")
-        test_log = runner.run("dotnet test")
+        print(f"   🧪 Running dotnet test (detailed output)...")
+        # Use detailed verbosity to capture actual test failures, assertions, and stack traces
+        test_log = runner.run("dotnet test --logger 'console;verbosity=detailed'")
 
-        combined = (build_log + "\n" + test_log).lower()
+        # Check for actual errors (not just warnings)
+        combined = build_log + "\n" + test_log
         errors = ""
         
-        if "error" in combined or "failed" in combined:
+        # Patterns that indicate ACTUAL build/test failures
+        has_build_errors = "error CS" in combined or "error :" in combined.lower()
+        has_build_failed = "Build FAILED" in combined or "build failed" in combined.lower()
+        
+        # Look for actual test failures by parsing test results
+        # Pattern: "Failed!  - Failed:     1, Passed:     0"
+        has_test_failed = False
+        failed_test_count = 0
+        
+        # Search for xUnit/NUnit test result patterns
+        test_result_patterns = [
+            r"Failed!\s+-\s+Failed:\s+(\d+)",  # xUnit: "Failed!  - Failed:     1"
+            r"Failed:\s+(\d+)",  # Generic: "Failed:     1"
+            r"Test Run Failed",  # Explicit failure message
+        ]
+        
+        for pattern in test_result_patterns:
+            match = re.search(pattern, combined)
+            if match:
+                if match.groups():  # Has capture group with count
+                    try:
+                        failed_test_count = int(match.group(1))
+                        if failed_test_count > 0:
+                            has_test_failed = True
+                            break
+                    except (ValueError, IndexError):
+                        pass
+                else:  # "Test Run Failed" - no count
+                    has_test_failed = True
+                    break
+        
+        has_critical_error = has_build_errors or has_build_failed or has_test_failed
+        
+        # Check for warnings that we should ignore (configurable)
+        ignored_warnings = ["CS8618", "CS8602", "CS8604"]  # Nullable reference warnings
+        
+        # Extract warning codes from build log
+        warning_lines = [line for line in combined.split('\n') if 'warning CS' in line]
+        
+        # Count warnings vs errors
+        error_lines = [line for line in combined.split('\n') 
+                      if 'error CS' in line or ('error :' in line.lower() and 'warning' not in line.lower())]
+        
+        if warning_lines:
+            print(f"   ⚠️  Found {len(warning_lines)} warning(s)")
+            # Show samples of warnings
+            for line in warning_lines[:3]:
+                if any(code in line for code in ignored_warnings):
+                    print(f"      ℹ️  Ignored: {line.strip()[:100]}...")
+        
+        if has_critical_error:
             errors = (build_log + "\n\n" + test_log).strip()
-            print(f"   ❌ Verification failed - errors detected")
+            
+            # Build detailed error message
+            error_msg = f"Verification failed - "
+            error_parts = []
+            if len(error_lines) > 0:
+                error_parts.append(f"{len(error_lines)} compilation error(s)")
+            if has_build_failed:
+                error_parts.append("build failed")
+            if failed_test_count > 0:
+                error_parts.append(f"{failed_test_count} test(s) failed")
+            elif has_test_failed:
+                error_parts.append("tests failed")
+            
+            print(f"   ❌ {error_msg}{', '.join(error_parts)}")
+            
+            # Show samples of actual errors
+            if error_lines:
+                for line in error_lines[:3]:
+                    print(f"      🔴 {line.strip()[:120]}")
+            
+            # Show test failure details if available
+            if has_test_failed:
+                # Extract actual test failure messages (look for "Failed" or "Error Message:")
+                lines = combined.split('\n')
+                for i, line in enumerate(lines):
+                    if 'Failed!' in line or 'Test Run Failed' in line:
+                        print(f"      🧪 {line.strip()[:120]}")
+                    # Show error messages and stack traces
+                    if 'Error Message:' in line or 'Stack Trace:' in line or '  Message:' in line:
+                        # Print this line and next few lines for context
+                        for j in range(i, min(i + 3, len(lines))):
+                            if lines[j].strip():
+                                print(f"      💥 {lines[j].strip()[:150]}")
+                    if 'Failed' in line and 'Test' in line and '[FAIL]' in line:
+                        print(f"      ❌ {line.strip()[:150]}")
+            
+            update_progress(state, sid, StepStatus.FAILED, errors=errors)
+            for line in error_lines[:3]:
+                print(f"      🔴 {line.strip()[:120]}")
             update_progress(state, sid, StepStatus.FAILED, errors=errors)
             
             log_decision(state, DecisionType.ERROR_FIXING,
@@ -688,7 +1086,11 @@ def make_coder_graph(
 
     def fixer_node(state: CoderState) -> CoderState:
         sid = state["step_queue"][state["step_index"]]
+        step = step_by_id[sid]
         progress_info = state.get("progress_info", {})
+        
+        # Read existing workspace context to provide full code context
+        existing_code = get_existing_workspace_context(step)
         
         # Get current fix tracking data
         current_attempts = progress_info.get(sid, {}).get("fix_attempts", 0)
@@ -800,7 +1202,29 @@ def make_coder_graph(
         if error_analysis.get("extracted_info"):
             print(f"   📊 Extracted details:")
             for key, value in error_analysis["extracted_info"].items():
-                print(f"      • {key}: {value}")
+                if key == "failed_tests":
+                    print(f"      💥 Failed tests:")
+                    for test in value[:3]:  # Show first 3
+                        print(f"         - {test}")
+                elif key == "error_messages":
+                    print(f"      ❌ Error messages:")
+                    for msg in value[:3]:  # Show first 3
+                        print(f"         - {msg}")
+                elif key == "expected_vs_actual":
+                    print(f"      ⚖️  Expected vs Actual:")
+                    for expected, actual in value[:2]:  # Show first 2
+                        print(f"         Expected: {expected.strip()}")
+                        print(f"         Actual:   {actual.strip()}")
+                elif key == "failed_assertions":
+                    print(f"      🎯 Failed assertions:")
+                    for assertion in value[:3]:  # Show first 3
+                        print(f"         - {assertion}")
+                elif key == "stack_trace_locations":
+                    print(f"      📍 Stack trace (top frames):")
+                    for method, file, line in value[:3]:  # Show top 3 frames
+                        print(f"         at {method} in {file}:line {line}")
+                else:
+                    print(f"      • {key}: {value}")
         
         # Build enhanced context with memory
         fix_history = progress_info.get(sid, {}).get("fix_history", [])
@@ -825,8 +1249,49 @@ def make_coder_graph(
         extracted_context = ""
         if error_analysis.get("extracted_info"):
             extracted_context = "\n\nEXTRACTED ERROR DETAILS:\n"
-            for key, value in error_analysis["extracted_info"].items():
-                extracted_context += f"- {key}: {value}\n"
+            
+            # Special formatting for test failures
+            if error_analysis["error_type"] == "test_failure":
+                extracted = error_analysis["extracted_info"]
+                
+                # Highlight the primary failing test method
+                if "test_method_name" in extracted:
+                    extracted_context += f"\n🎯 PRIMARY FAILING TEST METHOD:\n"
+                    extracted_context += f"  {extracted['test_method_name']}\n"
+                    if "test_file" in extracted and "test_line" in extracted:
+                        extracted_context += f"  Location: {extracted['test_file']}:line {extracted['test_line']}\n"
+                
+                if "failed_tests" in extracted:
+                    extracted_context += f"\n🧪 ALL FAILED TESTS:\n"
+                    for test in extracted["failed_tests"]:
+                        extracted_context += f"  - {test}\n"
+                
+                if "error_messages" in extracted:
+                    extracted_context += f"\n❌ ERROR MESSAGES:\n"
+                    for msg in extracted["error_messages"]:
+                        extracted_context += f"  - {msg}\n"
+                
+                if "expected_vs_actual" in extracted:
+                    extracted_context += f"\n⚖️  EXPECTED VS ACTUAL:\n"
+                    for expected, actual in extracted["expected_vs_actual"]:
+                        extracted_context += f"  Expected: {expected.strip()}\n"
+                        extracted_context += f"  Actual:   {actual.strip()}\n"
+                        extracted_context += f"\n"
+                
+                if "failed_assertions" in extracted:
+                    extracted_context += f"\n🔍 FAILED ASSERTIONS:\n"
+                    for assertion in extracted["failed_assertions"]:
+                        extracted_context += f"  - {assertion}\n"
+                
+                if "stack_trace_locations" in extracted:
+                    extracted_context += f"\n📍 STACK TRACE (Top Frames):\n"
+                    for method, file, line in extracted["stack_trace_locations"][:5]:
+                        extracted_context += f"  at {method}\n"
+                        extracted_context += f"     in {file}:line {line}\n"
+            else:
+                # Regular formatting for other error types
+                for key, value in error_analysis["extracted_info"].items():
+                    extracted_context += f"- {key}: {value}\n"
         
         log_decision(state, DecisionType.ERROR_FIXING,
                     f"Attempting fix #{current_attempts + 1} for {sid}",
@@ -839,15 +1304,136 @@ def make_coder_graph(
         if error_analysis.get("extracted_info"):
             extracted = error_analysis["extracted_info"]
             
+            # For test failures, read the test file and implementation files
+            if error_analysis["error_type"] == "test_failure":
+                # Refresh workspace tree to ensure we have latest files
+                workspace_tree = workspace.list_tree(max_files=1000)
+                
+                # DEBUG: Show workspace info
+                print(f"   [DEBUG] Workspace root: {workspace.root}")
+                print(f"   [DEBUG] Workspace tree has {len(workspace_tree)} files (refreshed)")
+                
+                # First, try to read specific failing test method if we have the info
+                if "test_method_name" in extracted and "test_file" in extracted:
+                    test_method = extracted["test_method_name"]
+                    test_file = extracted["test_file"]
+                    test_line = extracted.get("test_line", "")
+                    
+                    print(f"   🔍 Extracting test method: {test_method} from {test_file}:line {test_line}")
+                    
+                    # DEBUG: Check if file exists on disk
+                    from pathlib import Path
+                    abs_test_file = Path(test_file)
+                    if abs_test_file.exists():
+                        print(f"   [DEBUG] ✅ Test file exists on disk at absolute path")
+                    else:
+                        print(f"   [DEBUG] ❌ Test file NOT found at absolute path: {test_file}")
+                    
+                    # Clean up test file path (may be absolute, need to match with relative workspace paths)
+                    clean_test_path = test_file.replace("\\\\", "/").replace("\\", "/")
+                    # Extract just the filename and some parent directories for matching
+                    test_file_parts = clean_test_path.split('/')
+                    # Try to match with "tests/ProjectName/FileName.cs" pattern
+                    if len(test_file_parts) >= 3:
+                        # Take last 3 parts: tests/Claims.Application.Tests/DeclarerSinistreCommandHandlerTests.cs
+                        short_path = '/'.join(test_file_parts[-3:])
+                    else:
+                        short_path = test_file_parts[-1]  # Just filename
+                    
+                    print(f"   🔍 Looking for file matching: {short_path} or {test_file_parts[-1]}")
+                    print(f"   📁 Workspace has {len(workspace_tree)} files")
+                    
+                    # Show test files in workspace for debugging
+                    test_files_in_workspace = [f for f in workspace_tree if 'Test' in f and f.endswith('.cs')]
+                    print(f"   📁 Found {len(test_files_in_workspace)} test files (.cs files with 'Test' in name)")
+                    if test_files_in_workspace:
+                        for tf in test_files_in_workspace[:5]:
+                            print(f"      - {tf}")
+                    else:
+                        # Show some .cs files to see what the paths look like
+                        cs_files = [f for f in workspace_tree if f.endswith('.cs')][:10]
+                        print(f"   📁 Sample .cs files in workspace ({len(cs_files)} shown):")
+                        for cf in cs_files:
+                            print(f"      - {cf}")
+                        # Also show if there are any 'tests' or 'Claims.Application.Tests' paths
+                        test_dirs = [f for f in workspace_tree if 'test' in f.lower()][:10]
+                        if test_dirs:
+                            print(f"   📁 Files with 'test' in path ({len(test_dirs)} total, showing first 10):")
+                            for td in test_dirs:
+                                print(f"      - {td}")
+                    
+                    # Find and read the actual test file
+                    found_test_file = False
+                    for workspace_file in workspace_tree:
+                        # Match if the workspace file ends with our short path or contains the file name
+                        if workspace_file.endswith(short_path) or workspace_file.endswith(test_file_parts[-1]):
+                            found_test_file = True
+                            print(f"   ✅ Found test file in workspace: {workspace_file}")
+                            try:
+                                full_content = workspace.read_text_if_exists(workspace_file)
+                                if not full_content:
+                                    print(f"   ⚠️  Could not read test file content")
+                                    break
+                                # Extract just the failing test method
+                                method_content = extract_test_method(full_content, test_method, test_line)
+                                files_content += f"\n\n========== 🔍 FAILING TEST CODE: {workspace_file} ==========\n"
+                                files_content += method_content
+                                files_content += "\n" + "="*60
+                                print(f"   ✅ Extracted test method ({len(method_content)} chars)")
+                            except Exception as e:
+                                print(f"   ⚠️  Failed to extract test method: {e}")
+                                log_decision(state, DecisionType.ERROR_FIXING, 
+                                           f"Could not extract test method", 
+                                           f"Error: {e}", "", "")
+                            break
+                    
+                    if not found_test_file:
+                        print(f"   ⚠️  Test file not found in workspace (looking for: {short_path})")
+                
+                # Also read other test files for broader context (but truncated)
+                test_files = [f for f in workspace_tree if '.Tests' in f and f.endswith('.cs')]
+                for test_file in test_files[:2]:  # Read up to 2 additional test files
+                    # Skip if we already read this file above
+                    if "test_file" in extracted and test_file in extracted["test_file"]:
+                        continue
+                    try:
+                        content = workspace.read_text_if_exists(test_file)
+                        if not content:
+                            continue
+                        # Truncate to avoid too much context
+                        if len(content) > 5000:
+                            content = content[:5000] + "\n... (truncated)"
+                        files_content += f"\n\n========== OTHER TEST FILE: {test_file} ==========\n{content}\n" + "="*60
+                    except:
+                        pass
+                
+                # If we have stack trace locations, read those files
+                if "stack_trace_locations" in extracted:
+                    for method, file_path, line_num in extracted["stack_trace_locations"][:3]:
+                        # Clean up the file path
+                        clean_path = file_path.replace("\\\\", "/").replace("\\", "/")
+                        for workspace_file in workspace_tree:
+                            if clean_path in workspace_file or workspace_file.endswith(clean_path):
+                                try:
+                                    content = workspace.read_text_if_exists(workspace_file)
+                                    if not content:
+                                        continue
+                                    files_content += f"\n\n========== IMPLEMENTATION FILE: {workspace_file} (error at line {line_num}) ==========\n{content}\n" + "="*60
+                                    break
+                                except:
+                                    pass
+            
             # For constructor errors, read the class definition
-            if error_analysis["error_type"] == "constructor_mismatch" and "class_name" in extracted:
+            elif error_analysis["error_type"] == "constructor_mismatch" and "class_name" in extracted:
                 # Try to find the file containing the class
                 class_name = extracted["class_name"]
                 workspace_tree = state.get('workspace_tree', [])
                 for file_path in workspace_tree:
                     if file_path.endswith(f"{class_name}.cs") or file_path.endswith(f"/{class_name}.cs"):
                         try:
-                            content = workspace.read_text(file_path)
+                            content = workspace.read_text_if_exists(file_path)
+                            if not content:
+                                continue
                             files_content += f"\n\n========== CURRENT CONTENT OF {file_path} ==========\n{content}\n" + "="*60
                             break
                         except:
@@ -858,8 +1444,9 @@ def make_coder_graph(
                 # Read the failing .csproj file to see current references
                 if "failing_project" in extracted:
                     try:
-                        csproj_content = workspace.read_text(extracted["failing_project"])
-                        files_content += f"\n\n========== FAILING PROJECT FILE {extracted['failing_project']} ==========\n{csproj_content}\n" + "="*60
+                        csproj_content = workspace.read_text_if_exists(extracted["failing_project"])
+                        if csproj_content:
+                            files_content += f"\n\n========== FAILING PROJECT FILE {extracted['failing_project']} ==========\n{csproj_content}\n" + "="*60
                     except:
                         pass
                 
@@ -880,7 +1467,9 @@ def make_coder_graph(
                         for nf in namespace_files[:5]:  # Show first 5
                             files_content += f"  - {nf}\n"
                             try:
-                                content = workspace.read_text(nf)
+                                content = workspace.read_text_if_exists(nf)
+                                if not content:
+                                    continue
                                 # Check if it actually has the namespace
                                 if f"namespace {search_namespace}" in content:
                                     files_content += f"    ✓ Contains: namespace {search_namespace}\n"
@@ -900,14 +1489,61 @@ def make_coder_graph(
                 if source_file:
                     try:
                         # Try to read the source file
-                        content = workspace.read_text(source_file)
-                        files_content += f"\n\n========== SOURCE FILE {source_file} ==========\n{content}\n" + "="*60
+                        content = workspace.read_text_if_exists(source_file)
+                        if content:
+                            files_content += f"\n\n========== SOURCE FILE {source_file} ==========\n{content}\n" + "="*60
                     except:
                         pass
         
         # Build specific instructions based on error type
         specific_instructions = ""
-        if error_analysis['error_type'] == 'constructor_mismatch':
+        if error_analysis['error_type'] == 'test_failure':
+            specific_instructions = """
+🧪 CRITICAL FIX FOR TEST FAILURE:
+
+⚠️  A UNIT TEST IS FAILING - You MUST fix the PRODUCTION CODE, not the test!
+
+📖 SCROLL UP TO SEE THE ACTUAL FAILING TEST CODE!
+   Look for the section marked: "🔍 FAILING TEST CODE"
+   This shows you the EXACT test method that's failing with line numbers
+   The failing line is marked with ⚠️
+
+STEP 1: UNDERSTAND THE TEST
+  - READ the failing test code shown above carefully
+  - Understand what behavior the test expects
+  - Look at the Arrange (setup), Act (action), and Assert (assertion)
+  - Pay special attention to the line marked with ⚠️ - this is where it failed
+
+STEP 2: IDENTIFY THE PROBLEM
+  - Look at the Error Message in "EXTRACTED ERROR DETAILS" section
+  - Check "EXPECTED VS ACTUAL" values - what's different?
+  - Look at "FAILED ASSERTIONS" to see which assertion failed
+  - The stack trace shows you exactly where in your code it failed
+
+STEP 3: FIX THE PRODUCTION CODE
+  - **DO NOT modify the test** unless it's clearly incorrect
+  - Fix the implementation code that the test is calling
+  - Make the actual behavior match the expected behavior
+  - Common issues:
+    * Wrong return value (check Expected vs Actual)
+    * Missing property initialization
+    * Incorrect logic/calculation
+    * Missing dependency injection
+    * Null reference (check for null before using)
+
+STEP 4: VERIFY THE FIX
+  - Ensure your fix addresses the exact error message
+  - Don't make assumptions - use the actual error details shown above
+  - If the error says "Expected: True, Actual: False", find what condition should be true
+
+EXAMPLE:
+  Test shows: Assert.True(result.IsSuccess)
+  Error: Expected: True, Actual: False
+  Fix: Make sure the operation sets IsSuccess = true when it succeeds
+
+REMEMBER: The test defines the expected behavior. Your job is to make the code match that behavior!
+"""
+        elif error_analysis['error_type'] == 'constructor_mismatch':
             specific_instructions = """
 CRITICAL FIX FOR CONSTRUCTOR MISMATCH (CS1729):
 You MUST read the actual class file content provided above and see what constructors exist.
@@ -1036,6 +1672,10 @@ SUGGESTED ACTIONS:
 {suggested_actions}
 {specific_instructions}
 {workspace_summary}
+
+EXISTING WORKSPACE CODE (for full context):
+{existing_code}
+
 {memory_context}
 
 IMPORTANT INSTRUCTIONS:
@@ -1110,27 +1750,84 @@ Return JSON with updated file contents only for files you change. Include FULL f
         # next step?
         next_index = state["step_index"] + 1
         if next_index >= len(state["step_queue"]):
-            # Final completion
-            total_time = _calculate_duration(state["start_time"], datetime.now().isoformat())
-            completed = state.get("completed_steps", 0)
-            total = state.get("total_steps", 0)
-            failed_fixes = sum(1 for p in progress_info.values() if p["status"] == StepStatus.FAILED)
-            
-            print(f"\n🎉 EXECUTION COMPLETE!")
-            print(f"   ⏱️  Total time: {total_time}")
-            print(f"   📊 Steps completed: {completed}/{total}")
-            print(f"   ❌ Steps failed: {failed_fixes}")
-            print(f"   🔧 Total fix attempts: {len(state.get('global_fix_memory', []))}")
-            print(f"   ⚠️  Special treatments: {len(state.get('special_treatments', []))}")
-            print(f"   📋 Decisions logged: {len(state.get('decision_log', []))}")
-            
-            return END
+            # All steps executed - route to final validation
+            print(f"\n🔀 ROUTING: {sid} -> final_validation (all steps complete)")
+            return "final_validation"
 
         state["executed_steps"] = executed
         print(f"\n🔀 ROUTING: {sid} -> advance (success)")
         return "advance"
 
     def advance_node(state: CoderState) -> CoderState:
+        # Commit the changes from the completed step
+        current_step_id = state["step_queue"][state["step_index"]]
+        current_step = step_by_id[current_step_id]
+        progress_info = state.get("progress_info", {})
+        
+        # Get files modified in this step
+        files_modified = progress_info.get(current_step_id, {}).get("files_modified", [])
+        
+        # Create Git commit if we have a feature branch
+        if state.get("feature_branch"):
+            try:
+                # Check if there are any changes to commit
+                status_result = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=str(workspace.root),
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+                
+                if status_result.stdout.strip():
+                    # There are changes to commit
+                    # Stage all changes
+                    add_result = subprocess.run(
+                        ["git", "add", "-A"],
+                        cwd=str(workspace.root),
+                        capture_output=True,
+                        text=True,
+                        timeout=10
+                    )
+                    
+                    if add_result.returncode != 0:
+                        print(f"   ⚠️  Failed to stage changes: {add_result.stderr.strip()}")
+                    else:
+                        # Create commit message
+                        commit_msg = f"{current_step_id}: {current_step.title}"
+                        if files_modified:
+                            commit_msg += f"\n\nFiles modified: {', '.join(files_modified)}"
+                        
+                        # Commit
+                        commit_result = subprocess.run(
+                            ["git", "commit", "-m", commit_msg],
+                            cwd=str(workspace.root),
+                            capture_output=True,
+                            text=True,
+                            timeout=10
+                        )
+                        
+                        if commit_result.returncode == 0:
+                            print(f"   ✅ Git commit created: {current_step_id}")
+                            # Show commit hash
+                            hash_result = subprocess.run(
+                                ["git", "rev-parse", "--short", "HEAD"],
+                                cwd=str(workspace.root),
+                                capture_output=True,
+                                text=True,
+                                timeout=10
+                            )
+                            if hash_result.returncode == 0:
+                                commit_hash = hash_result.stdout.strip()
+                                print(f"      📝 Commit: {commit_hash}")
+                        else:
+                            print(f"   ⚠️  Failed to create commit: {commit_result.stderr.strip()}")
+                else:
+                    print(f"   ℹ️  No changes to commit for this step")
+                
+            except Exception as e:
+                print(f"   ⚠️  Could not create Git commit: {e}")
+        
         new_index = state["step_index"] + 1
         if new_index < len(state["step_queue"]):
             next_step_id = state["step_queue"][new_index]
@@ -1139,6 +1836,156 @@ Return JSON with updated file contents only for files you change. Include FULL f
             print(f"   📝 Next: {next_step.title}")
         
         return {"step_index": new_index}
+
+    def final_validation_node(state: CoderState) -> CoderState:
+        """Final validation: Run dotnet build and test on the entire solution."""
+        print(f"\n{'='*60}")
+        print(f"🏁 FINAL VALIDATION - Testing Complete Solution")
+        print(f"{'='*60}")
+        
+        print(f"\n   🔨 Running dotnet build on solution...")
+        build_log = runner.run("dotnet build")
+        
+        print(f"   🧪 Running dotnet test on solution (detailed output)...")
+        # Use detailed verbosity to capture actual test failures
+        test_log = runner.run("dotnet test --logger 'console;verbosity=detailed'")
+        
+        # Check for errors using same logic as verify_node
+        combined = build_log + "\n" + test_log
+        
+        # Patterns that indicate ACTUAL build/test failures
+        has_build_errors = "error CS" in combined or "error :" in combined.lower()
+        has_build_failed = "Build FAILED" in combined or "build failed" in combined.lower()
+        
+        # Look for actual test failures by parsing test results
+        has_test_failed = False
+        failed_test_count = 0
+        
+        # Search for xUnit/NUnit test result patterns
+        test_result_patterns = [
+            r"Failed!\s+-\s+Failed:\s+(\d+)",  # xUnit: "Failed!  - Failed:     1"
+            r"Failed:\s+(\d+)",  # Generic: "Failed:     1"
+            r"Test Run Failed",  # Explicit failure message
+        ]
+        
+        for pattern in test_result_patterns:
+            match = re.search(pattern, combined)
+            if match:
+                if match.groups():  # Has capture group with count
+                    try:
+                        failed_test_count = int(match.group(1))
+                        if failed_test_count > 0:
+                            has_test_failed = True
+                            break
+                    except (ValueError, IndexError):
+                        pass
+                else:  # "Test Run Failed" - no count
+                    has_test_failed = True
+                    break
+        
+        has_critical_error = has_build_errors or has_build_failed or has_test_failed
+        
+        # Count errors and warnings
+        error_lines = [line for line in combined.split('\n') 
+                      if 'error CS' in line or ('error :' in line.lower() and 'warning' not in line.lower())]
+        warning_lines = [line for line in combined.split('\n') if 'warning CS' in line]
+        
+        # Extract test results
+        test_summary = ""
+        for line in combined.split('\n'):
+            if "Passed!" in line or "Failed!" in line:
+                test_summary = line.strip()
+                break
+        
+        if has_critical_error:
+            print(f"\n   ❌ FINAL VALIDATION FAILED")
+            
+            # Build detailed error parts
+            error_parts = []
+            if len(error_lines) > 0:
+                error_parts.append(f"{len(error_lines)} compilation error(s)")
+                print(f"      🔴 Found {len(error_lines)} compilation error(s)")
+                for line in error_lines[:5]:
+                    print(f"         • {line.strip()[:120]}")
+            
+            if failed_test_count > 0:
+                error_parts.append(f"{failed_test_count} test(s) failed")
+                print(f"      🧪 Found {failed_test_count} test failure(s)")
+            elif has_test_failed:
+                error_parts.append("tests failed")
+                print(f"      🧪 Tests failed")
+            
+            if warning_lines:
+                print(f"      ⚠️  Found {len(warning_lines)} warning(s)")
+            
+            errors = (build_log + "\n\n" + test_log).strip()
+            
+            # Log final status
+            total_time = _calculate_duration(state["start_time"], datetime.now().isoformat())
+            completed = state.get("completed_steps", 0)
+            total = state.get("total_steps", 0)
+            
+            print(f"\n{'='*60}")
+            print(f"❌ EXECUTION FAILED - Final validation errors")
+            print(f"{'='*60}")
+            print(f"   ⏱️  Total time: {total_time}")
+            print(f"   📊 Steps completed: {completed}/{total}")
+            print(f"   🔧 Total fix attempts: {len(state.get('global_fix_memory', []))}")
+            print(f"   ❌ Final build/test: FAILED")
+            print(f"\nPlease review the errors above and fix manually.")
+            
+            return {"last_errors": errors, "current_status": "Failed - Final validation errors"}
+        
+        # Success!
+        progress_info = state.get("progress_info", {})
+        total_time = _calculate_duration(state["start_time"], datetime.now().isoformat())
+        completed = state.get("completed_steps", 0)
+        total = state.get("total_steps", 0)
+        failed_fixes = sum(1 for p in progress_info.values() if p["status"] == StepStatus.FAILED)
+        
+        print(f"\n   ✅ FINAL VALIDATION PASSED")
+        if test_summary:
+            print(f"      ✓ {test_summary}")
+        if warning_lines:
+            print(f"      ℹ️  Found {len(warning_lines)} warning(s) (ignored)")
+        
+        print(f"\n{'='*60}")
+        print(f"🎉 EXECUTION COMPLETE - All tests passing!")
+        print(f"{'='*60}")
+        print(f"   ⏱️  Total time: {total_time}")
+        print(f"   📊 Steps completed: {completed}/{total}")
+        print(f"   ❌ Steps failed: {failed_fixes}")
+        print(f"   🔧 Total fix attempts: {len(state.get('global_fix_memory', []))}")
+        print(f"   ⚠️  Special treatments: {len(state.get('special_treatments', []))}")
+        print(f"   📋 Decisions logged: {len(state.get('decision_log', []))}")
+        print(f"   ✅ Final build/test: PASSED")
+        
+        # Show Git branch information
+        if state.get("feature_branch"):
+            print(f"\n{'='*60}")
+            print(f"🌿 GIT SUMMARY")
+            print(f"{'='*60}")
+            print(f"   📌 Feature branch: {state['feature_branch']}")
+            
+            # Show commit count
+            try:
+                log_result = subprocess.run(
+                    ["git", "log", "--oneline"],
+                    cwd=str(workspace.root),
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+                if log_result.returncode == 0:
+                    commit_count = len(log_result.stdout.strip().split('\n'))
+                    print(f"   📝 Commits created: {commit_count}")
+                    print(f"\n   💡 To push your changes:")
+                    print(f"      cd {workspace.root}")
+                    print(f"      git push origin {state['feature_branch']}")
+            except Exception:
+                pass
+        
+        return {"build_log": build_log, "test_log": test_log, "last_errors": "", "current_status": "Complete"}
 
     g = StateGraph(CoderState)
 
@@ -1149,6 +1996,7 @@ Return JSON with updated file contents only for files you change. Include FULL f
     g.add_node("verify", verify_node)
     g.add_node("fixer", fixer_node)
     g.add_node("advance", advance_node)
+    g.add_node("final_validation", final_validation_node)
 
     g.set_entry_point("init")
     g.add_edge("init", "build_step_queue")
@@ -1159,10 +2007,11 @@ Return JSON with updated file contents only for files you change. Include FULL f
     g.add_conditional_edges(
         "verify",
         route_after_verify,
-        {"fixer": "fixer", "advance": "advance", END: END},
+        {"fixer": "fixer", "advance": "advance", "final_validation": "final_validation"},
     )
     g.add_edge("fixer", "verify")
     g.add_edge("advance", "run_commands")
+    g.add_edge("final_validation", END)
 
     def get_status_report(state: CoderState) -> str:
         """Generate a comprehensive status report"""

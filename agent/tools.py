@@ -20,6 +20,9 @@ ALLOWED_EXT = {
     ".targets",
     ".http",
     ".gitignore",
+    ".sample",
+    ".txt",
+    ".config",
 }
 
 

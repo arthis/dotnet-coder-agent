@@ -112,6 +112,126 @@ The agent includes sophisticated error detection and fixing for common .NET comp
 3. If doesn't exist: creates the type with proper namespace
 4. Adds project or NuGet references as needed
 
+## Git Integration
+
+The agent automatically creates feature branches and commits changes for each step when working in a Git repository.
+
+### Prerequisites
+
+**IMPORTANT:** Your workspace must be a Git repository for this feature to work.
+
+```bash
+# If workspace is not yet a git repo, initialize it first:
+cd /path/to/workspace
+git init
+git add .
+git commit -m "Initial commit"
+```
+
+The agent will:
+- ✅ Check if workspace is a Git repository
+- ✅ Create feature branch BEFORE any work starts (captures all changes)
+- ✅ Commit after EACH step completes
+- ⚠️  Skip Git operations if not in a repo (prints helpful warning)
+
+### Automatic Branch Creation
+
+When the agent starts (in `init_node`, before any files are created):
+1. **Detects current Git branch** (e.g., `main` or `master`)
+2. **Creates a feature branch** based on the plan objective
+   - Branch name format: `feature/<sanitized-objective>`
+   - Example: `feature/build-claims-processing-system`
+3. **Switches to the new branch** immediately
+4. **All subsequent work happens on this branch**
+
+Branch name sanitization:
+- Converts to lowercase
+- Replaces special characters with hyphens
+- Limits to 50 characters
+- Removes leading/trailing hyphens
+
+### Automatic Commits Per Step
+
+After each successful step (in `advance_node`):
+1. **Checks for changes** (`git status --porcelain`)
+2. **Stages all changes** (`git add -A`)
+3. **Creates a commit** with:
+   - Commit message: `<step-id>: <step-title>`
+   - Includes list of files modified in the commit body
+   - Shows commit hash
+4. **Example commit:**
+   ```
+   step-01-create-solution: Create solution structure
+   
+   Files modified: MySolution.sln, src/MyProject/MyProject.csproj
+   ```
+
+**Output for each commit:**
+```
+✅ Git commit created: step-01-create-solution
+   📝 Commit: a1b2c3d
+```
+
+### Benefits
+
+- ✅ **Clear history**: Each step is a separate commit
+- ✅ **Easy review**: See exactly what changed in each step
+- ✅ **Easy rollback**: Revert specific steps if needed
+- ✅ **Ready for PR**: Feature branch ready to push when complete
+- ✅ **Works seamlessly**: Detects if you're in a Git repo, gracefully skips if not
+
+### Example Workflow
+
+```bash
+# Ensure workspace is a Git repository
+cd /path/to/workspace
+git init
+git add .
+git commit -m "Initial commit"
+
+# Run the agent with a spec
+python -m agent.main --spec spec-01-claims-api --workspace /path/to/workspace
+
+# Output shows branch creation:
+# 🌿 GIT BRANCH SETUP
+#    📍 Current branch: main
+#    ✅ Created and switched to feature branch: feature/build-claims-processing-api
+#    💡 All changes will be committed to this branch
+
+# After each step:
+# ✅ Git commit created: step-01-create-solution
+#    📝 Commit: a1b2c3d
+
+# When complete:
+# 🎉 EXECUTION COMPLETE - All tests passing!
+# ============================================================
+# 🌿 GIT SUMMARY
+# ============================================================
+#    📌 Feature branch: feature/build-claims-processing-api
+#    📝 Commits created: 6
+#
+#    💡 To push your changes:
+#       cd /path/to/workspace
+#       git push origin feature/build-claims-processing-api
+
+# Push and create PR
+git push origin feature/build-claims-processing-api
+```
+
+### Non-Git Workspaces
+
+If the workspace is not a Git repository:
+- Agent detects this and prints helpful instructions:
+  ```
+  ⚠️  Not a Git repository
+  💡 To use Git integration, initialize git in workspace:
+     cd /path/to/workspace
+     git init
+  ```
+- Continues normally without Git operations
+- No impact on core functionality
+- All features work except branch/commit creation
+
 ## Usage
 
 ```bash

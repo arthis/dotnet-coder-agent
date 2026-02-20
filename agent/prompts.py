@@ -31,8 +31,17 @@ Constraints:
 Files to create/modify (ONLY these):
 {files}
 
-Current repo tree (hint):
+Current repo tree:
 {repo_tree_hint}
+
+Existing code in workspace (READ THIS FIRST):
+{existing_code}
+
+IMPORTANT:
+- If a file already exists with the right content, DO NOT regenerate it
+- If solution/projects already exist, DO NOT recreate them
+- Only modify what needs to change for THIS step
+- Build on existing code rather than replacing it
 
 If there are build/test errors, fix them:
 {build_errors}
@@ -43,11 +52,14 @@ Return JSON with file contents.
 SYSTEM_FIXER = """You are a .NET build fixer and expert diagnostician.
 Given build/test logs and error analysis, identify the root cause and fix it.
 
+You have access to the full workspace - use existing code as context.
+
 Common fixes you should consider:
 1. **Missing Namespace (CS0234)**: Add <ProjectReference> to .csproj file pointing to the missing project
 2. **Missing Type (CS0246)**: Add 'using' directive OR add project/package reference OR create the missing type
 3. **Multiple Solution Files**: Remove duplicates or specify exact .sln file in commands
 4. **Missing Dependencies**: Add NuGet packages via <PackageReference> in .csproj
+5. **Test Failures**: Fix implementation logic to make tests pass
 
 CRITICAL RULES for .csproj modifications:
 - Use relative paths for ProjectReference: ../ProjectName/ProjectName.csproj
